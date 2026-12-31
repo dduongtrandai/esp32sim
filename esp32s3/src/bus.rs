@@ -306,6 +306,7 @@ impl SocBus {
         }
         self.uart_pins = self.board.uses_uart_pins();
         self.board_edges = self.board.uses_gpio_edges();
+        for (pin, source) in self.board.analog_sources() { esp_soc::SocBus::analog_set(self, pin, source); }
         for (bus, address, device) in self.board.i2c_devices() {
             self.periph.i2c[bus as usize].attach(address, device);
         }
@@ -961,6 +962,7 @@ impl SocBus {
         if self.board_edges { self.board.advance_to(self.cycles); }
         // Reads may flush before the periodic backstop. Refresh for either edge
         // of a clocked source, without breaking every block that polls MMIO.
+        esp_soc::js_parts::set_now(self.cycles);
         self.irq_dirty |= self.periph.tick(cycles as u64);
         if self.periph.uart.iter().any(|u| u.has_queued()) { self.pace_uart_input(cycles); }
         if self.uart_pins {

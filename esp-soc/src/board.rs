@@ -164,6 +164,9 @@ pub trait BoardModel {
     /// A page control on part `id`: `field` set to `value` (a sensor's reading). Returns whether
     /// the board has such a control.
     fn ui_input(&mut self, _id: &str, _field: &str, _value: f64) -> bool { false }
+    /// Analog sources the board's parts put on ADC pads, attached with its other devices (and again
+    /// after a reset).
+    fn analog_sources(&self) -> Vec<(u8, esp_periph::AnalogSource)> { Vec::new() }
 }
 
 pub type Board = Box<dyn BoardModel>;

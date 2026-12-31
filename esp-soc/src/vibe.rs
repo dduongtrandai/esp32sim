@@ -21,8 +21,9 @@
 //! - `analog`: a voltage on `signal`'s ADC pad; the page sets it with `adc`.
 //! - any part with a `js` object: a model the host runs (`crate::js_parts`). `js` says what the
 //!   board must route to it: `listens` (pins whose drive state it hears), `rest` (`[pin, level]`
-//!   resting levels of lines it holds), `i2c` (its address on I2C0), `spi` (true: the bytes on its
-//!   `sck`/`mosi` pins) and `pwm` (pins whose PWM the page should see).
+//!   resting levels of lines it holds), `i2c` (its address on I2C0, or a list of them), `spi` (true:
+//!   the bytes on its `sck`/`mosi` pins, answered on `miso`), `uart` (pins it hears a UART on), `adc`
+//!   (pads it puts a voltage on) and `pwm` (pins whose PWM the page should see).
 use std::sync::{Arc, Mutex};
 
 use esp_periph::i2c::I2cDevice;
@@ -114,10 +115,15 @@ struct JsPart {
     /// Pins it hears, with the drive state last reported.
     listens: Vec<(u8, Drive)>,
     rest: Vec<(u8, bool)>,
-    i2c: Option<u8>,
+    i2c: Vec<u8>,
     spi: bool,
     sck: Option<u8>,
     mosi: Option<u8>,
+    miso: Option<u8>,
+    /// Pins it hears a UART's characters on.
+    uart: Vec<u8>,
+    /// Pads whose voltage it sets.
+    adc: Vec<u8>,
     pwm: Vec<u8>,
 }
 
@@ -138,10 +144,16 @@ impl JsPart {
             kind: kind.to_string(),
             listens: pins("listens").into_iter().map(|p| (p, Drive::Z)).collect(),
             rest,
-            i2c: js.get("i2c").and_then(Json::as_i64).filter(|a| (1..=0x7f).contains(a)).map(|a| a as u8),
+            i2c: match js.get("i2c") {
+                Some(Json::Arr(list)) => list.iter().filter_map(Json::as_i64).collect(),
+                other => other.and_then(Json::as_i64).into_iter().collect::<Vec<i64>>(),
+            }.into_iter().filter(|a| (1..=0x7f).contains(a)).map(|a| a as u8).collect(),
             spi: matches!(js.get("spi"), Some(Json::Bool(true))),
             sck: pin(p, "sck"),
             mosi: pin(p, "mosi"),
+            miso: pin(p, "miso"),
+            uart: pins("uart"),
+            adc: pins("adc"),
             pwm: pins("pwm"),
         }
     }
@@ -150,6 +162,8 @@ impl JsPart {
         let routed = pins.sclk != 0 || pins.mosi != 0;
         !routed || (pins.sclk >> sck & 1 == 1 && pins.mosi >> mosi & 1 == 1)
     }
+    /// Whether its MISO line is the one the controller samples.
+    fn answers_on(&self, pins: &SpiPins) -> bool { self.miso.is_none() || pins.miso.is_none() || self.miso == pins.miso }
 }
 
 fn drive_of(pin: u8, enabled: u64, output: u64) -> Drive {
@@ -185,7 +199,9 @@ pub struct VibeBoard {
     /// Edges and releases the host's parts put on their lines, due and not yet delivered.
     js_edges: Vec<BoardEdge>,
     js_released: Vec<u8>,
+    js_uart: Vec<crate::uart::UartInput>,
     has_js: bool,
+    has_uart: bool,
 }
 
 fn pin(p: &Json, role: &str) -> Option<u8> {
@@ -248,7 +264,8 @@ impl VibeBoard {
             if let Some(part) = part { parts.push((i.to_string(), part)); }
         }
         let has_js = parts.iter().any(|(_, p)| matches!(p, Part::Js(_)));
-        Ok(Self { parts, levels: 0, now: 0, gpio_events: 0, cycle_hz, js_edges: Vec::new(), js_released: Vec::new(), has_js })
+        let has_uart = parts.iter().any(|(_, p)| matches!(p, Part::Js(j) if !j.uart.is_empty()));
+        Ok(Self { parts, levels: 0, now: 0, gpio_events: 0, cycle_hz, js_edges: Vec::new(), js_released: Vec::new(), js_uart: Vec::new(), has_js, has_uart })
     }
 
     /// The board's display: its first OLED or TFT, in the design's order.
@@ -285,6 +302,13 @@ impl VibeBoard {
             match e.level {
                 Some(level) => self.js_edges.push(BoardEdge { cycle: e.cycle, pin: e.pin, level }),
                 None => self.js_released.push(e.pin),
+            }
+        }
+        if !self.has_uart { return; }
+        while let Some(b) = js_parts::with_host(None, |h| h.uart_rx(cycle)) {
+            match self.js_uart.last_mut().filter(|i| i.pin == b.pin && i.baud == b.baud) {
+                Some(input) => input.data.push(b.byte),
+                None => self.js_uart.push(crate::uart::UartInput::new(b.pin, b.baud, vec![b.byte])),
             }
         }
     }
@@ -353,24 +377,66 @@ impl BoardModel for VibeBoard {
                 for &b in tx { t.panel.byte(b); }
             }
         }
-        if self.has_js && !tx.is_empty() {
+        // MISO idles high; the selected part drives it
+        let mut rx = vec![0xff; rx_len];
+        if self.has_js && (!tx.is_empty() || rx_len != 0) {
             for j in self.js_parts() {
                 if j.spi && j.on_wires(&pins) {
                     let index = j.index;
-                    js_parts::with_host((), |h| h.spi(index, tx));
+                    let mut answer = vec![0xff; rx_len];
+                    if js_parts::with_host(false, |h| h.spi(index, tx, &mut answer)) && j.answers_on(&pins) {
+                        for (r, a) in rx.iter_mut().zip(answer) { *r &= a; }
+                    }
                 }
             }
         }
-        vec![0xff; rx_len] // no MISO on these modules
+        rx
+    }
+
+    fn uses_uart_pins(&self) -> bool { self.has_uart }
+
+    fn uart_tx(&mut self, cycle: VirtualCycle, route: crate::uart::UartRoute, byte: u8) {
+        let Some(baud) = route.baud else { return };
+        for j in self.js_parts() {
+            if j.uart.iter().any(|&p| route.transmits_on(p)) {
+                let index = j.index;
+                js_parts::with_host((), |h| h.uart_tx(index, byte, baud, cycle));
+            }
+        }
+    }
+
+    fn uart_rx(&mut self, cycle: VirtualCycle) -> Vec<crate::uart::UartInput> {
+        self.pull_js_edges(cycle);
+        std::mem::take(&mut self.js_uart)
+    }
+
+    fn analog_sources(&self) -> Vec<(u8, esp_periph::AnalogSource)> {
+        self.js_parts().flat_map(|j| {
+            let part = j.index;
+            j.adc.iter().map(move |&pin| (pin, esp_periph::AnalogSource::Hook(esp_periph::AnalogHook::new(move |cycle| {
+                js_parts::with_host(0.0, |h| h.volts(part, pin, cycle))
+            }))))
+        }).collect()
     }
 
     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> {
-        self.parts.iter().filter_map(|(_, p)| match p {
+        let mut at: Vec<(u8, Vec<u32>)> = Vec::new();
+        for j in self.js_parts() {
+            for &addr in &j.i2c {
+                match at.iter_mut().find(|(a, _)| *a == addr) {
+                    Some((_, parts)) => parts.push(j.index),
+                    None => at.push((addr, vec![j.index])),
+                }
+            }
+        }
+        let mut devices: Vec<(u8, u8, Box<dyn I2cDevice>)> = at.into_iter()
+            .map(|(addr, parts)| (0u8, addr, Box::new(JsI2c::new(parts, addr)) as Box<dyn I2cDevice>)).collect();
+        devices.extend(self.parts.iter().filter_map(|(_, p)| match p {
             Part::Oled { addr, state } => Some((0u8, *addr, Box::new(Ssd1306I2c::new(state.clone())) as Box<dyn I2cDevice>)),
             Part::Sensor { kind, addr, values } => sensors::make(kind, values.clone()).map(|d| (0u8, *addr, d)),
-            Part::Js(j) => j.i2c.map(|addr| (0u8, addr, Box::new(JsI2c { part: j.index }) as Box<dyn I2cDevice>)),
             _ => None,
-        }).collect()
+        }));
+        devices
     }
 
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
@@ -694,6 +760,44 @@ mod tests {
         let s = b.ui_state(&[(13, Some((50.0, 4915)))]).unwrap();
         assert!(s.contains(r#"{"id":"1","kind":"hcsr04","js":true,"pins":{"5":{"on":false,"pwm":null}}}"#), "{s}");
         assert!(s.contains(r#"{"id":"4","kind":"servo","js":true,"pins":{"13":{"on":false,"pwm":[50.0,4915]}}}"#), "{s}");
+        set_host(None);
+    }
+
+    #[test]
+    fn js_parts_answer_on_miso_speak_uart_and_set_adc_pads() {
+        use crate::js_parts::{set_host, test_host::{Log, TestHost, SERIAL}, JsUartByte};
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let log = Arc::new(Mutex::new(Log::default()));
+        set_host(Some(Box::new(TestHost(log.clone()))));
+        let cfg = r#"{"parts":[
+            {"kind":"rc522","pins":{"sck":18,"mosi":23,"miso":19,"cs":5},"js":{"spi":true}},
+            {"kind":"gps","pins":{"tx":16,"rx":17},"js":{"uart":[17]}},
+            {"kind":"mq_gas","pins":{"signal":34},"js":{"adc":[34]}},
+            {"kind":"gy86","pins":{"sda":21,"scl":22},"js":{"i2c":[104,30,119]}}
+        ]}"#;
+        let mut b = VibeBoard::from_config(cfg, HZ).unwrap();
+        assert!(b.uses_uart_pins());
+        assert_eq!(b.i2c_devices().iter().map(|d| d.1).collect::<Vec<_>>(), vec![104, 30, 119]);
+        let mut devs = b.i2c_devices();
+        devs[1].2.start(true);
+        assert_eq!(log.lock().unwrap().i2c, vec![(3, crate::js_parts::i2c_op::START_READ, 30)], "the address phase says which address");
+        log.lock().unwrap().miso = vec![0xa5, 0x5a];
+        let on = |miso| SpiPins { sclk: 1 << 18, mosi: 1 << 23, miso: Some(miso), cs: 0 };
+        assert_eq!(b.spi_transfer_pins(3, on(19), &[0x80, 0], 2), vec![0xa5, 0x5a]);
+        assert_eq!(b.spi_transfer_pins(3, on(4), &[0x80, 0], 2), vec![0xff, 0xff], "MISO routed to another pin");
+        b.uart_tx(10, crate::uart::UartRoute::new(2, 1 << 17, Some(16), Some(9600)), b'A');
+        b.uart_tx(10, crate::uart::UartRoute::new(1, 1 << 10, Some(9), Some(9600)), b'B');
+        assert_eq!(log.lock().unwrap().uart, vec![(1, b'A', 9600)]);
+        log.lock().unwrap().uart_out = b"ok".iter().map(|&byte| (500, JsUartByte { pin: 16, baud: 9600, byte })).collect();
+        assert!(b.uart_rx(499).is_empty());
+        b.advance_to(500);
+        let got = b.uart_rx(500);
+        assert_eq!((got.len(), got[0].pin, got[0].baud, got[0].data.as_slice()), (1, 16, 9600, &b"ok"[..]));
+        log.lock().unwrap().volts = 1.25;
+        let mut pads = esp_periph::AnalogInputs::new(HZ);
+        for (pin, source) in b.analog_sources() { pads.set(pin, source); }
+        assert_eq!(pads.volts(34, 1), 1.25);
+        assert_eq!(pads.volts(35, 1), 0.0);
         set_host(None);
     }
 

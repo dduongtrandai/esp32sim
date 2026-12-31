@@ -46,7 +46,7 @@ pub use usb_serial_jtag::UsbSerialJtag;
 pub use systimer::Systimer;
 pub use timg::{Timer, TimerGroup};
 pub use gpio::Gpio;
-pub use analog::{AdcObservation, AnalogInputs, AnalogSource};
+pub use analog::{AdcObservation, AnalogHook, AnalogInputs, AnalogSource};
 pub use ledc::{Ledc, LedcLayout};
 pub use mcpwm::Mcpwm;
 pub use rtc_cntl::{reset_cause_name, RtcCntl, RST_POWERON, RST_RTCWDT_CPU, RST_RTCWDT_RTC, RST_RTCWDT_SYS, RST_SW_CPU, RST_SW_SYS};

@@ -17,6 +17,18 @@ pub enum AnalogSource {
     /// Host voltage samples played on its own clock. Clones share the bounded queue.
     Stream(AnalogStream),
     RawStream(AnalogStream<u16>),
+    /// Volts computed at the moment of each conversion (a part modelled by the host).
+    Hook(AnalogHook),
+}
+/// A function of the host bus cycle count that says what a pad is at, in volts.
+#[derive(Clone)]
+pub struct AnalogHook { volts: Arc<dyn Fn(u64) -> f32 + Send + Sync>, clock_offset: u64 }
+impl AnalogHook {
+    pub fn new(volts: impl Fn(u64) -> f32 + Send + Sync + 'static) -> Self { Self { volts: Arc::new(volts), clock_offset: 0 } }
+    fn sample(&self, now: u64) -> f32 {
+        let v = (self.volts)(now.saturating_add(self.clock_offset));
+        if v.is_finite() { v } else { 0.0 }
+    }
 }
 impl std::fmt::Debug for AnalogSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,6 +37,7 @@ impl std::fmt::Debug for AnalogSource {
             AnalogSource::Wave { samples, rate_hz, .. } => write!(f, "Wave({} samples @ {rate_hz} Hz)", samples.len()),
             AnalogSource::RawStream(_) => write!(f, "Stream(raw counts)"),
             AnalogSource::Stream(_) => write!(f, "Stream(volts)"),
+            AnalogSource::Hook(_) => write!(f, "Hook"),
         }
     }
 }
@@ -51,6 +64,7 @@ impl AnalogInputs {
             match source {
                 AnalogSource::Stream(stream) => stream.clock_offset = offset,
                 AnalogSource::RawStream(stream) => stream.clock_offset = offset,
+                AnalogSource::Hook(hook) => hook.clock_offset = offset,
                 AnalogSource::Const(_) | AnalogSource::Wave { .. } => {}
             }
         }
@@ -73,6 +87,7 @@ impl AnalogInputs {
         match source {
             None | Some(AnalogSource::RawStream(_)) => 0.0,
             Some(AnalogSource::Const(v)) => *v,
+            Some(AnalogSource::Hook(hook)) => hook.sample(now_cycles),
             Some(AnalogSource::Stream(stream)) => stream.sample(now_cycles, self.cpu_hz),
             Some(AnalogSource::Wave { samples, rate_hz, start_cycles }) => {
                 if samples.is_empty() { return 0.0; }
@@ -86,6 +101,16 @@ impl AnalogInputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_hook_is_asked_at_each_conversion_on_the_bus_clock() {
+        let mut a = AnalogInputs::new(1_000);
+        a.set(4, AnalogSource::Hook(AnalogHook::new(|now| now as f32 / 1000.0)));
+        assert_eq!(a.volts(4, 250), 0.25);
+        a.set_stream_clock_offset(1_000);
+        assert_eq!(a.volts(4, 250), 1.25);
+        a.set(4, AnalogSource::Hook(AnalogHook::new(|_| f32::NAN)));
+        assert_eq!(a.volts(4, 0), 0.0);
+    }
     #[test]
     fn wave_follows_emulated_time_and_holds_the_ends() {
         let mut a = AnalogInputs::new(1_000);

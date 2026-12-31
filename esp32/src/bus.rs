@@ -429,6 +429,7 @@ impl SocBus {
         self.pins_active = self.board.uses_gpio_edges() || self.board.uses_uart_pins();
         for (pin, level) in self.board.input_levels() { self.periph.gpio.set_input(pin, level); }
         if self.pins_active { self.deliver_board_inputs(); }
+        for (pin, source) in self.board.analog_sources() { esp_soc::SocBus::analog_set(self, pin, source); }
         for (bus, address, device) in self.board.i2c_devices() {
             if let Some(i2c) = self.periph.i2c.get_mut(bus as usize) {
                 i2c.attach(address, device);
@@ -647,6 +648,7 @@ impl Bus for SocBus {
             self.deliver_board_inputs();
             for input in self.board.uart_rx(self.cycles) { self.periph.uart_pin_input(&input); self.irq_dirty = true; }
         }
+        esp_soc::js_parts::set_now(self.cycles);
         let irq_changed = self.periph.tick(elapsed);
         self.irq_dirty |= irq_changed;
         if self.deep_sleep { self.timer_wake(); }
