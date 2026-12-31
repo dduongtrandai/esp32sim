@@ -305,3 +305,25 @@ fn the_shared_router_sees_a_pad_left_at_function_0_as_gpio_before_any_io_mux_wri
     assert_eq!(g.routes().software_output(23), Some(true));
     assert_eq!(g.routes().software_output(15), None); // MTDO at function 0, io_mux_reg.h
 }
+
+#[test]
+fn a_released_open_drain_pad_reads_the_line_and_a_push_pull_one_its_own_level() {
+    let mut g = ClassicGpio::new();
+    let pin = 4;
+    g.write(IOMUX + IOMUX_OFFSETS[pin], 2 << 12 | 1 << 9 | 1 << 8); // GPIO, FUN_IE, FUN_WPU
+    g.write(0x88 + 4 * pin as u32, 1 << 2);                         // GPIO_PIN4_REG: PAD_DRIVER
+    g.write(0x24, 1 << pin);
+    g.write(0x08, 1 << pin);
+    assert!(g.pad_level(pin), "nothing else on the line: the pull-up");
+    g.set_input(pin as u8, false);
+    assert!(!g.pad_level(pin), "a DHT22 holding the released line low");
+    assert_eq!(g.read(0x3c) & (1 << pin), 0);
+    g.set_input(pin as u8, true);
+    assert!(g.pad_level(pin));
+    g.write(0x0c, 1 << pin);
+    assert!(!g.pad_level(pin), "the chip's own low wins");
+    g.write(0x08, 1 << pin);
+    g.set_input(pin as u8, false);
+    g.write(0x88 + 4 * pin as u32, 0);
+    assert!(g.pad_level(pin), "push-pull drives the pad");
+}
