@@ -325,9 +325,15 @@ impl ClassicGpio {
         oe ^= cfg & (1 << 11) != 0;
         oe.then_some(level)
     }
+    /// GPIO_PINn_PAD_DRIVER (bit 2, soc/esp32/include/soc/gpio_reg.h, IDF v4.4.7): an open-drain
+    /// pad only pulls low. Released (output high), it reads what else is on the line, which idles high.
     fn pad_level(&self, pin: usize) -> bool {
-        self.driven(pin)
-            .unwrap_or(self.gpio.input & (1 << pin) != 0)
+        let line = self.gpio.input & (1 << pin) != 0;
+        match self.driven(pin) {
+            Some(true) if self.gpio.pin[pin] & (1 << 2) != 0 => self.external & (1 << pin) == 0 || line,
+            Some(level) => level,
+            None => line,
+        }
     }
     fn driven_levels(&self) -> [Option<bool>; 40] {
         std::array::from_fn(|pin| self.driven(pin))
