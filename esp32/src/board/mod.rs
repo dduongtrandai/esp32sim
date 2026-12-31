@@ -8,6 +8,7 @@ pub mod tdisplay;
 pub mod aithinker;
 pub mod ulanzi;
 pub mod cyd;
+pub mod vibecam;
 
 pub use tdisplay::*;
 
@@ -16,6 +17,8 @@ pub fn make_board(name: &str) -> Option<esp_soc::Board> {
     // prefix: esp32sim asks this factory before the S3's, which builds `vibe:`.
     if let Some(config) = name.strip_prefix("vibe-esp32:") {
         return match esp_soc::vibe::VibeBoard::from_config(config, crate::periph::CPU_HZ) {
+            // `"camera"`: an ESP32-CAM, whose OV2640 sits beside whatever else is wired to it
+            Ok(b) if vibecam::has_camera(config) => Some(Box::new(vibecam::VibeCam::new(b))),
             Ok(b) => Some(Box::new(b)),
             Err(e) => { eprintln!("{e}"); None }
         };

@@ -36,8 +36,12 @@ pub struct AiThinkerCam {
     frame_start: Option<u64>,
     unsupported_reported: bool,
     jpeg_reported: bool,
+    /// Encode the picture when the sketch asks for JPEG and the host gave none of that size.
+    encode_jpeg: bool,
+    /// The last encoded frame, until the picture or the size changes.
+    encoded: Option<(u32, u32, Arc<Vec<u8>>)>,
 }
-impl Default for AiThinkerCam { fn default() -> Self { Self { sensor: Default::default(), source: Default::default(), powered_down: Arc::new(Mutex::new(true)), now: 0, next: None, vsync: false, edges: Vec::new(), frame_start: None, unsupported_reported: false, jpeg_reported: false } } }
+impl Default for AiThinkerCam { fn default() -> Self { Self { sensor: Default::default(), source: Default::default(), powered_down: Arc::new(Mutex::new(true)), now: 0, next: None, vsync: false, edges: Vec::new(), frame_start: None, unsupported_reported: false, jpeg_reported: false, encode_jpeg: false, encoded: None } } }
 
 struct Sccb { sensor: Arc<Mutex<Ov2640>>, powered_down: Arc<Mutex<bool>> }
 // Power is shared with the SCCB device so a powered-down sensor does not ACK.
@@ -51,6 +55,27 @@ impl I2cDevice for Sccb {
     fn write(&mut self, byte: u8) -> bool { self.sensor.lock().unwrap().write(byte) }
     fn read(&mut self) -> u8 { self.sensor.lock().unwrap().read() }
     fn stop(&mut self) { self.sensor.lock().unwrap().stop(); }
+}
+
+impl AiThinkerCam {
+    /// For a board fed plain pictures (vibe-iot's page): JPEG sketches get their frames too.
+    pub fn encoding_jpeg() -> Self { Self { encode_jpeg: true, ..Self::default() } }
+
+    /// A JPEG of the picture at the sensor's size (black without one). The driver's buffer is a
+    /// fifth of the pixel count, so a busy picture is coded coarser until it fits.
+    fn encode(&mut self, w: u32, h: u32) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        if w == 0 || h == 0 || w > 1600 || h > 1200 { return None; }
+        if self.encoded.as_ref().is_none_or(|(cw, ch, _)| (*cw, *ch) != (w, h)) {
+            let rgb = self.source.camera_preview(w, h).unwrap_or_else(|| vec![0; (w * h * 3) as usize]);
+            let mut file = esp_soc::jpeg_encode::encode(&rgb, w, h, 75)?;
+            for quality in [55, 35, 20, 8] {
+                if file.len() <= (w * h / 5) as usize { break; }
+                file = esp_soc::jpeg_encode::encode(&rgb, w, h, quality)?;
+            }
+            self.encoded = Some((w, h, Arc::new(file)));
+        }
+        self.encoded.clone()
+    }
 }
 
 impl BoardModel for AiThinkerCam {
@@ -99,7 +124,7 @@ impl BoardModel for AiThinkerCam {
         let sensor = Arc::new(Mutex::new(Ov2640::new(self.sensor.clone())));
         (0..2).map(|port| (port, 0x30, Box::new(Sccb { sensor: sensor.clone(), powered_down: self.powered_down.clone() }) as Box<dyn I2cDevice>)).collect()
     }
-    fn set_camera_picture(&mut self, p: Picture) -> Result<(), &'static str> { self.source.set_camera_picture(p) }
+    fn set_camera_picture(&mut self, p: Picture) -> Result<(), &'static str> { self.encoded = None; self.source.set_camera_picture(p) }
     fn camera_preview(&self, w: u32, h: u32) -> Option<Vec<u8>> { self.source.camera_preview(w, h) }
     fn camera_frame_with_clock(&mut self, clock: &dyn Fn(u8) -> Option<(f64, u32)>) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         let config = *self.sensor.lock().unwrap();
@@ -112,7 +137,8 @@ impl BoardModel for AiThinkerCam {
             8 => PixelFormat::Rgb565,
             mode if jpeg_mode(mode) => {
                 // No encoder: only host JPEG of exactly the configured size is a frame.
-                let frame = self.source.jpeg_frame(config.width, config.height);
+                let mut frame = self.source.jpeg_frame(config.width, config.height);
+                if frame.is_none() && self.encode_jpeg { frame = self.encode(config.width, config.height); }
                 if frame.is_none() && !self.jpeg_reported {
                     eprintln!("[camera] JPEG output {}x{} has no host JPEG of that size", config.width, config.height);
                     self.jpeg_reported = true;
